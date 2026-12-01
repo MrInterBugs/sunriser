@@ -61,11 +61,13 @@ cycle of every timer channel) and, on the SunRiser 10, the colour of the status 
 | Ethernet | the MAC's descriptor DMA and a LAN8720 PHY; frames go to libslirp, which answers DHCP and forwards the port |
 | MAC address | a 24AA02E48 EEPROM on I2C1 |
 | RTC | the F1 seconds counter and the F4 calendar with its wakeup timer; backup registers; kept in `backup.json` |
-| timers | counters, update interrupts and the compare registers (the LED outputs) |
-| RCC, PWR, GPIO, EXTI, CRC | as far as the firmware uses them; the reset flags show power-on and software resets |
+| timers | counters (TIM6 times the firmware's delays) and the compare registers (the LED outputs) |
+| RCC, PWR, GPIO, EXTI | as far as the firmware uses them; the reset flags show power-on and software resets |
 
-Not emulated: the SunRiser 10's WiFi module (the firmware runs without it), temperature sensors (none found), the
-watchdog (v1.006/v1.007 do not enable it), and physical timing. The device is **offline by default**: it gets an
+Only what the firmware uses is modelled; any other register keeps what is written, and a CPU feature it does not
+use (SVC, WFI, the process stack in thread mode) stops the emulator with a message. Not emulated: the SunRiser 10's
+WiFi module (the firmware runs without it), temperature sensors (none found), the watchdog (v1.006/v1.007 do not
+enable it), and physical timing. The device is **offline by default**: it gets an
 address (10.0.2.15), a gateway and a DNS server by DHCP, but nothing it sends leaves 10.0.2.0/24, so it reaches
 neither the vendor's finder service nor NTP. `--online` lifts that.
 
@@ -86,6 +88,7 @@ cd emulator && .venv/bin/python -m sunriser_emu --bee ../DEV.BEE
 ## Tests
 
 ```sh
-python3 -m unittest discover -s emulator/tests                               # the parts
-SUNRISER_BEE=NEW.BEE python3 -m unittest discover -s emulator/tests          # and both boards, end to end
+cd emulator && .venv/bin/pip install -r requirements-dev.txt                 # msgpack for the end-to-end test
+.venv/bin/python -m unittest discover -s tests                               # the parts
+SUNRISER_BEE=NEW.BEE .venv/bin/python -m unittest discover -s tests          # and both boards, end to end
 ```

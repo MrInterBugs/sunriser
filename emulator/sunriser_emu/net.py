@@ -110,9 +110,6 @@ class Network:
         self.deliver = None                     # set by the machine: frame -> device
         self.timers = {}
         self.pollfds = []
-        self.wake_r, self.wake_w = os.pipe()
-        os.set_blocking(self.wake_r, False)
-        self.frames_blocked = 0
         cfg = SlirpConfig(version=1, in_enabled=True, vnetwork=_addr('10.0.2.0'), vnetmask=_addr('255.255.255.0'),
                           vhost=_addr('10.0.2.2'), vdhcp_start=_addr(GUEST), vnameserver=_addr('10.0.2.3'),
                           vhostname=b'sunriser-emulator', disable_host_loopback=not online)
@@ -165,39 +162,26 @@ class Network:
 
     def send(self, frame):
         """A frame from the device."""
-        if not self.online and not offline_pass(frame):
-            self.frames_blocked += 1
-            return
-        self.lib.slirp_input(self.slirp, frame, len(frame))
+        if self.online or offline_pass(frame):
+            self.lib.slirp_input(self.slirp, frame, len(frame))
 
-    def poll(self, timeout):
-        """Serve the host side for up to timeout seconds (less if something arrives)."""
-        tmo = ctypes.c_uint32(max(0, int(timeout * 1000)))
+    def poll(self):
+        """Serve the host side: whatever the sockets of libslirp have ready now, and its timers."""
+        timeout = ctypes.c_uint32(0)
         self.pollfds = []
-        self.lib.slirp_pollfds_fill(self.slirp, ctypes.byref(tmo), self._add_poll, None)
+        self.lib.slirp_pollfds_fill(self.slirp, ctypes.byref(timeout), self._add_poll, None)
         p = select.poll()
-        p.register(self.wake_r, select.POLLIN)
         for fd, ev, _ in self.pollfds:
             mask = ((select.POLLIN if ev & POLL_IN else 0) | (select.POLLOUT if ev & POLL_OUT else 0)
                     | (select.POLLPRI if ev & POLL_PRI else 0))
             p.register(fd, mask)
-        wait = min(int(timeout * 1000), tmo.value)
-        try:
-            ready = dict(p.poll(wait))
-            err = 0
-        except InterruptedError:
-            ready, err = {}, 1
-        if self.wake_r in ready:
-            try:
-                os.read(self.wake_r, 64)
-            except BlockingIOError:
-                pass
+        ready = dict(p.poll(0))
         for item in self.pollfds:
             r = ready.get(item[0], 0)
             item[2] = ((POLL_IN if r & select.POLLIN else 0) | (POLL_OUT if r & select.POLLOUT else 0)
                        | (POLL_PRI if r & select.POLLPRI else 0) | (POLL_ERR if r & select.POLLERR else 0)
                        | (POLL_HUP if r & select.POLLHUP else 0))
-        self.lib.slirp_pollfds_poll(self.slirp, err, self._get_revents, None)
+        self.lib.slirp_pollfds_poll(self.slirp, 0, self._get_revents, None)
         now = time.monotonic_ns() // 1_000_000
         for key, (cb, opaque, expire) in list(self.timers.items()):
             if expire is not None and expire <= now and key in self.timers:

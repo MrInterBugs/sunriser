@@ -1,4 +1,6 @@
 """Unit tests of the emulator's parts: python3 -m unittest discover -s emulator/tests"""
+import contextlib
+import io
 import os
 import struct
 import sys
@@ -10,7 +12,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB, UC_MODE_MCLASS  # noqa: E402
 from unicorn.arm_const import UC_CPU_ARM_CORTEX_M3, UC_ARM_REG_PC, UC_ARM_REG_SP, UC_ARM_REG_R4  # noqa: E402
 
-from sunriser_emu import cortexm, fat  # noqa: E402
+from sunriser_emu import cortexm, extract, fat  # noqa: E402
 from sunriser_emu.bee import Bee  # noqa: E402
 from sunriser_emu.net import offline_pass  # noqa: E402
 from sunriser_emu.sdcard import SdCard  # noqa: E402
@@ -35,6 +37,18 @@ class BeeTest(unittest.TestCase):
             self.assertEqual(bee.images(8), (b'B' * 1500, b'A' * 2000))
             with self.assertRaises(ValueError):
                 bee.images(10)
+
+    def test_extract_writes_the_files_sunriser_factory_packs(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 'NEW.BEE')
+            make_bee(p, [(b'___firmware_description', b'SunRiser X v9'), (b'___firmware', b'A' * 2000),
+                         (b'___bootloader', b'B' * 1500), (b'___firmware10', b'C' * 3000)])
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(extract.main([p, d]), 0)
+            self.assertEqual(sorted(n for n in os.listdir(d) if n.endswith('.bin')),
+                             ['bootloader.bin', 'main.bin', 'main10.bin'])
+            with open(os.path.join(d, 'main10.bin'), 'rb') as f:
+                self.assertEqual(f.read(), b'C' * 3000)
 
 
 class FatTest(unittest.TestCase):
@@ -196,6 +210,9 @@ class OfflineTest(unittest.TestCase):
         self.assertFalse(offline_pass(frame(6, (10, 0, 2, 2), 51000, 80, 0x02)))              # own SYN
         self.assertFalse(offline_pass(frame(17, (10, 0, 2, 3), 5000, 53)))                     # DNS
         self.assertFalse(offline_pass(frame(6, (93, 184, 216, 34), 80, 51000, 0x10)))         # elsewhere
+        self.assertTrue(offline_pass(frame(1, (10, 0, 2, 2))))                                 # ICMP: ping
+        self.assertFalse(offline_pass(frame(2, (10, 0, 2, 2))))                                # IGMP
+        self.assertFalse(offline_pass(bytes(12) + b'\x86\xdd' + bytes(60)))                    # IPv6
 
 
 class FakeMachine:
@@ -235,8 +252,8 @@ class ExceptionTest(unittest.TestCase):
         uc.mem_write(0x08000180, self.HANDLER)
         m = FakeMachine(uc)
         scs = cortexm.SCS(m, fpu=False)
-        scs.write(0x14, 4, 999)                     # SysTick every 1000 cycles
-        scs.write(0x10, 4, 7)
+        scs.write_cb(uc, 0x14, 4, 999, None)        # SYST_RVR: a tick every 1000 cycles
+        scs.write_cb(uc, 0x10, 4, 7, None)          # SYST_CSR: on, with its interrupt, on the core clock
         uc.reg_write(UC_ARM_REG_SP, 0x20001000)
         uc.reg_write(UC_ARM_REG_PC, 0x08000101)
         for i in range(400):                        # a tick every third slice; slices of 7 to 19 instructions

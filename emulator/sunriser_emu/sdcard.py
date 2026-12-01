@@ -1,5 +1,5 @@
-"""An SDHC card in SPI mode, backed by an image file: the commands a FatFs `mmc_spi` driver sends (CMD0, CMD8,
-ACMD41, CMD58, CMD9/10, ACMD13, CMD16/17/18/12/24/25, ACMD23)."""
+"""An SDHC card in SPI mode, backed by an image file: the commands the firmware's FatFs `mmc_spi` driver sends
+(CMD0, CMD8, ACMD41, CMD58, CMD9, CMD17/18/12, CMD24/25, ACMD23); others are illegal commands."""
 import collections
 import os
 import struct
@@ -20,7 +20,6 @@ class SdCard:
         self.state = 'cmd'
         self.block = None
         self.data = bytearray()
-        self.reads = self.writes = 0
 
     def close(self):
         os.close(self.fd)
@@ -30,12 +29,8 @@ class SdCard:
         self.selected = not level
         if not self.selected:
             self.cmd.clear()
-            if self.state == 'read_multi':
-                self.state = 'cmd'
-                self.out.clear()
 
     def _read_block(self, n):
-        self.reads += 1
         data = os.pread(self.fd, 512, n * 512)
         return data.ljust(512, b'\0')
 
@@ -70,7 +65,6 @@ class SdCard:
             if len(self.data) == 514:
                 if self.block < self.blocks:
                     os.pwrite(self.fd, bytes(self.data[:512]), self.block * 512)
-                    self.writes += 1
                     self.block += 1
                     self.out.extend([0x05, 0x00, 0x00])
                 else:
@@ -102,19 +96,11 @@ class SdCard:
             self._r1(0x00)
         elif cmd == 58:
             self._r1(idle, 0xC0, 0xFF, 0x80, 0x00)
-        elif cmd == 16:
-            self._r1(idle)
         elif cmd == 9:
             c_size = self.blocks // 1024 - 1
             csd = bytes([0x40, 0x0E, 0x00, 0x32, 0x5B, 0x59, 0x00, (c_size >> 16) & 0x3F, (c_size >> 8) & 0xFF,
                          c_size & 0xFF, 0x7F, 0x80, 0x0A, 0x40, 0x00, 0x01])
             self._r1(0x00, *self._data_packet(csd))
-        elif cmd == 10:
-            cid = b'\x03SDEMU80\x10\x00\x00\x00\x01\x01\x6a\x01'
-            self._r1(0x00, *self._data_packet(cid))
-        elif cmd == 13 and app:
-            status = bytes([0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x90, 0x00, 0x0F, 0x05])
-            self._r1(0x00, 0x00, *self._data_packet(status.ljust(64, b'\0')))
         elif cmd == 23 and app:
             self._r1(0x00)
         elif cmd == 17:

@@ -10,6 +10,11 @@ import time
 import unittest
 import urllib.request
 
+try:
+    import msgpack                              # requirements-dev.txt
+except ImportError:
+    msgpack = None
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from sunriser_emu import fat  # noqa: E402
@@ -33,7 +38,7 @@ def fetch(url, data=None, method='GET', timeout=10):
         return r.status, gzip.decompress(body) if r.headers.get('Content-Encoding') == 'gzip' else body
 
 
-@unittest.skipUnless(BEE, 'set SUNRISER_BEE to an update file')
+@unittest.skipUnless(BEE and msgpack, 'set SUNRISER_BEE to an update file (and install requirements-dev.txt)')
 class BootTest(unittest.TestCase):
     def boot(self, board):
         bee = Bee(BEE)
@@ -62,16 +67,20 @@ class BootTest(unittest.TestCase):
         self.fail('the web server did not come up')
 
     def check(self, board):
-        m, state, base = self.boot(board)
+        m, state_dir, base = self.boot(board)
         status, body = fetch(base + '/')
         self.assertEqual(status, 200)
         self.assertIn(b'<html', body.lower())
-        # a configuration value written and read back (msgpack: {"testvalue": 1}, then ["testvalue"])
-        self.assertEqual(fetch(base + '/', b'\x81\xa9testvalue\x01', 'PUT')[0], 200)
-        status, body = fetch(base + '/', b'\x91\xa9testvalue', 'POST')
+        state = msgpack.unpackb(fetch(base + '/state')[1])
+        self.assertEqual(state['sunriser'], str(board))
+        self.assertEqual(len(state['pwms']), board)            # one LED channel per output: 8 or 10
+        self.assertEqual(state['lan_ip'], '10.0.2.15')
+        # a configuration value written and read back
+        self.assertEqual(fetch(base + '/', msgpack.packb({'testvalue': 1}), 'PUT')[0], 200)
+        status, body = fetch(base + '/', msgpack.packb(['testvalue']), 'POST')
         self.assertEqual(status, 200)
-        self.assertIn(b'\xa9testvalue\x01', body)
-        card = os.path.join(state, 'sdcard.img')
+        self.assertEqual(msgpack.unpackb(body)['testvalue'], 1)
+        card = os.path.join(state_dir, 'sdcard.img')
         names = fat.listdir(card)
         self.assertIn('FIRMWARE.BEE', names)                     # installed from NEW.BEE by the firmware
         self.assertIn('LOGS/', names)
