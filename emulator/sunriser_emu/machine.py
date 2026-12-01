@@ -398,6 +398,7 @@ class Machine:
         uc = self.uc
         ips = 20_000_000            # instructions the host executes per second, measured as it goes
         last_poll = last_show = last_save = time.monotonic()
+        self.logs.start()
         while self.stop_reason is None:
             now = self.now()
             nxt = self._next_event()
@@ -438,12 +439,12 @@ class Machine:
             if wall - last_show > 0.5:
                 self._show_pwm()
                 self._show_led()
-                self.logs.poll()
                 last_show = wall
             if wall - last_save > 10:
                 self.save()
                 last_save = wall
         self.save()
+        self.logs.stop()
         self.logs.poll()
         return self.stop_reason
 

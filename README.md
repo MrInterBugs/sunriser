@@ -39,8 +39,8 @@ Der Emulator im Verzeichnis [`emulator/`](emulator/README.md) führt die Firmwar
 einer Update-Datei (`.bee`) auf einem emulierten SunRiser 8 oder 10 aus: der
 Bootloader und die Firmware aus der Datei laufen Befehl für Befehl, und die
 Weboberfläche unter http://localhost:8080/ liefert die Firmware selbst aus.
-Benötigt werden Python 3 und libslirp (`apt install libslirp0`, auf macOS
-`brew install libslirp`):
+Benötigt werden Python 3, libslirp und mtools (`apt install libslirp0 mtools`,
+auf macOS `brew install libslirp mtools`):
 
 ```bash
 cd emulator

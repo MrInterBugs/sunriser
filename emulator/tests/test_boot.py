@@ -71,10 +71,10 @@ class BootTest(unittest.TestCase):
         status, body = fetch(base + '/', b'\x91\xa9testvalue', 'POST')
         self.assertEqual(status, 200)
         self.assertIn(b'\xa9testvalue\x01', body)
-        with open(os.path.join(state, 'sdcard.img'), 'rb') as f:
-            v = fat.Volume(f)
-            self.assertIsNotNone(v.lookup('FIRMWARE.BEE'))       # installed from NEW.BEE by the firmware
-            self.assertIsNotNone(v.lookup('LOGS'))
+        card = os.path.join(state, 'sdcard.img')
+        names = fat.listdir(card)
+        self.assertIn('FIRMWARE.BEE', names)                     # installed from NEW.BEE by the firmware
+        self.assertIn('LOGS/', names)
 
     def test_sunriser8(self):
         self.check(8)

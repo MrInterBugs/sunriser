@@ -12,7 +12,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt    # tested w
 open http://localhost:8080/
 ```
 
-It needs libslirp (Debian/Ubuntu: `apt install libslirp0`, macOS: `brew install libslirp`). The current firmware is
+It needs libslirp and mtools (Debian/Ubuntu: `apt install libslirp0 mtools`, macOS: `brew install libslirp mtools`). The current firmware is
 the vendor's http://sunriser.ledaquaristik.de/NEW.BEE (v1.007, SHA-256 `725b39ab…6e2415377`); any other update file
 works the same way.
 
@@ -57,7 +57,7 @@ cycle of every timer channel) and, on the SunRiser 10, the colour of the status 
 | CPU | Cortex-M3 / Cortex-M4F (Unicorn); exceptions, NVIC priorities, SysTick, the FPU's extended frames |
 | time | the device's clock follows the host's (`--speed` scales it); the CPU runs as fast as the host executes it (on an Apple M-series Mac about the speed of the real SunRiser 8; it keeps one core busy, as the firmware's main loop never sleeps) |
 | flash | the flash interface: unlock, page (F1) or sector (F4) erase, programming by stores; kept in `flash.bin` |
-| SD card | an SDHC card in SPI mode on SPI3 (chip select PD2), backed by `sdcard.img` (FAT32) |
+| SD card | an SDHC card in SPI mode on SPI3 (chip select PD2), backed by `sdcard.img` (FAT32, written with mtools) |
 | Ethernet | the MAC's descriptor DMA and a LAN8720 PHY; frames go to libslirp, which answers DHCP and forwards the port |
 | MAC address | a 24AA02E48 EEPROM on I2C1 |
 | RTC | the F1 seconds counter and the F4 calendar with its wakeup timer; backup registers; kept in `backup.json` |

@@ -49,36 +49,54 @@ class FatTest(unittest.TestCase):
         data = os.urandom(10000)
         fat.make_card(self.card, 512, {'NEW.BEE': data, 'EMPTY.TXT': b''})
         with open(self.card, 'rb') as f:
-            v = fat.Volume(f)
-            self.assertEqual(v.bits, 32)
-            self.assertEqual(v.start, fat.PART_START)
-            names = [e[0] for e in v.entries()]
-            self.assertEqual(names, ['NEW.BEE', 'EMPTY.TXT'])
-            self.assertEqual(v.get('NEW.BEE'), data)
-            self.assertEqual(v.get('EMPTY.TXT'), b'')
-            self.assertIsNone(v.get('NOPE.BIN'))
+            mbr = f.read(512)
+            f.seek(fat.PART_START * 512)
+            vbr = f.read(512)
+        self.assertEqual(struct.unpack_from('<I', mbr, 0x1C6)[0], fat.PART_START)      # first partition
+        self.assertEqual(vbr[82:90], b'FAT32   ')
+        self.assertEqual(vbr[13], fat.CLUSTER_SECTORS)
+        self.assertEqual(sorted(fat.listdir(self.card)), ['EMPTY.TXT', 'NEW.BEE'])
+        self.assertEqual(fat.get_file(self.card, 'NEW.BEE'), data)
+        self.assertEqual(fat.get_file(self.card, 'EMPTY.TXT'), b'')
+        self.assertIsNone(fat.get_file(self.card, 'NOPE.BIN'))
 
-    def test_replace_file_frees_old_clusters(self):
+    def test_replace_file(self):
         fat.make_card(self.card, 512, {'NEW.BEE': os.urandom(50000), 'FACTORY.BEE': b'f' * 9000})
-        with open(self.card, 'rb') as f:
-            free_before = fat.Volume(f).fat.count(0)
         new = os.urandom(20000)
         fat.put_file(self.card, 'NEW.BEE', new)
         fat.put_file(self.card, 'OTHER.BIN', b'x' * 5000)
-        with open(self.card, 'rb') as f:
-            v = fat.Volume(f)
-            self.assertEqual(v.get('NEW.BEE'), new)
-            self.assertEqual(v.get('FACTORY.BEE'), b'f' * 9000)
-            self.assertEqual(v.get('OTHER.BIN'), b'x' * 5000)
-            self.assertEqual(free_before - v.fat.count(0), 5 - 13 + 2)  # 50000 B: 13 clusters, now 5 + 2
-            self.assertEqual(v.lookup('NEW.BEE')[2], 20000)
+        self.assertEqual(fat.get_file(self.card, 'NEW.BEE'), new)
+        self.assertEqual(fat.get_file(self.card, 'FACTORY.BEE'), b'f' * 9000)
+        self.assertEqual(fat.get_file(self.card, 'OTHER.BIN'), b'x' * 5000)
+        self.assertEqual(fat.sizes(self.card, ''), {'NEW.BEE': 20000, 'FACTORY.BEE': 9000, 'OTHER.BIN': 5000})
 
-    def test_log_follower_reads_new_lines(self):
+    def test_log_follower_prints_appended_lines(self):
+        fat.make_card(self.card, 512, {})
+        fat._mtools('mmd', '-i', fat._drive(self.card), '::/LOGS', '::/LOGS/2026', '::/LOGS/2026/11', '::/LOGS/2026/12')
+        fat.put_file(self.card, 'LOGS/2026/11/30.LOG', b'yesterday\n')
+        fat.put_file(self.card, 'LOGS/2026/12/01.LOG', b'old line\n')
+        lines = []
+        follower = fat.LogFollower(self.card, lambda line, err: lines.append((line, err)))
+        follower.mark()                                   # what was there before is not printed
+        follower.poll()
+        self.assertEqual(lines, [])
+        fat.put_file(self.card, 'LOGS/2026/12/01.LOG', b'old line\nnew line\npart')
+        fat.put_file(self.card, 'LOGS/2026/12/01.ERR', b'!!! error\n')
+        follower.poll()
+        self.assertEqual(lines, [('new line', False), ('!!! error', True)])
+        fat.put_file(self.card, 'LOGS/2026/12/01.LOG', b'old line\nnew line\npartial line\n')
+        follower.poll()
+        self.assertEqual(lines[-1], ('partial line', False))
+
+    def test_log_follower_prints_a_new_days_file_from_its_start(self):
         fat.make_card(self.card, 512, {})
         lines = []
         follower = fat.LogFollower(self.card, lambda line, err: lines.append((line, err)))
+        follower.mark()                                   # no logs yet, as on a new card
+        fat._mtools('mmd', '-i', fat._drive(self.card), '::/LOGS', '::/LOGS/2026', '::/LOGS/2026/12')
+        fat.put_file(self.card, 'LOGS/2026/12/01.LOG', b'first boot\n')
         follower.poll()
-        self.assertEqual(lines, [])
+        self.assertEqual(lines, [('first boot', False)])
 
 
 class SdCardTest(unittest.TestCase):
