@@ -482,8 +482,6 @@ def create_state(state_dir, board, bee, card_mib=512, mac=None):
     fat.make_card(os.path.join(state_dir, 'sdcard.img'), card_mib, {'NEW.BEE': bee.data, 'FACTORY.BEE': bee.data})
     now = int(time.time())
     backup = {'bdcr': 0x0101 | 0x8000, 'regs': {}, 'rtc': now, 'saved_at': now}   # LSE on, RTC on LSE, enabled
-    if board == 10:
-        backup['regs'] = {str(0x50): 0x52590000 | time.gmtime(now).tm_year}      # 1.007's year marker
     with open(os.path.join(state_dir, 'backup.json'), 'w') as f:
         json.dump(backup, f)
     mac = mac or bytes([0x02] + [random.randrange(256) for _ in range(5)])
