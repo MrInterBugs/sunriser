@@ -103,13 +103,17 @@ class Flash(Regs):
             self.r[a] = v
 
     def _erase(self, cr):
-        m = self.m
-        if self.f4:
-            n = (cr >> 3) & 0xF                 # SNB: 16 KiB sectors 0-3, 64 KiB sector 4, then 128 KiB
-            start, size = (n * 0x4000, 0x4000) if n < 4 else (0x10000, 0x10000) if n == 4 else (0x20000 * (n - 4), 0x20000)
-        else:
-            start, size = (self.r.get(0x14, 0) - m.board.flash_base) & ~0x7FF, 0x800     # the 2 KiB page at AR
-        m.flash_erase(start, size)
+        if not self.f4:                         # the 2 KiB page that FLASH_AR points into
+            start, size = (self.r.get(0x14, 0) - self.m.board.flash_base) & ~0x7FF, 0x800
+        else:                                   # sector SNB: 16 KiB sectors 0-3, a 64 KiB sector 4, then 128 KiB
+            n = (cr >> 3) & 0xF
+            if n < 4:
+                start, size = n * 0x4000, 0x4000
+            elif n == 4:
+                start, size = 0x10000, 0x10000
+            else:
+                start, size = (n - 4) * 0x20000, 0x20000
+        self.m.flash_erase(start, size)
 
 
 class Gpio(Regs):
@@ -221,6 +225,11 @@ class Spi(Regs):
             self.r[a] = v
 
 
+CR1_PE, CR1_START, CR1_STOP, CR1_ACK, CR1_SWRST = 1, 1 << 8, 1 << 9, 1 << 10, 1 << 15
+SR1_SB, SR1_ADDR, SR1_BTF, SR1_RXNE, SR1_TXE, SR1_AF = 1, 1 << 1, 1 << 2, 1 << 6, 1 << 7, 1 << 10
+SR2_MSL, SR2_BUSY, SR2_TRA = 1, 1 << 1, 1 << 2
+
+
 class I2c(Regs):
     """I2C master (the STM32F1/F4 I2C v1) with devices by 7-bit address."""
 
@@ -243,18 +252,19 @@ class I2c(Regs):
             self.sr1_read = True
             return self.sr1
         if a == 0x18:                           # SR2: read after SR1 clears ADDR
-            if self.sr1 & 2 and self.sr1_read:
-                self.sr1 &= ~2
+            if self.sr1 & SR1_ADDR and self.sr1_read:
+                self.sr1 &= ~SR1_ADDR
                 if self.mode == 'rx':
                     self._fetch()
                 else:
-                    self.sr1 |= 0x80
+                    self.sr1 |= SR1_TXE
             self.sr1_read = False
             return self.sr2
-        if a == 0x10:                           # DR
+        if a == 0x10:                           # DR: the next byte moves up while ACK is set and STOP is not
             v = self.data if self.data is not None else 0xFF
             self.data, self.shift = self.shift, None
-            if self.data is not None and self.r.get(0x00, 0) & (1 << 10) and not self.r.get(0x00, 0) & (1 << 9):
+            cr1 = self.r.get(0x00, 0)
+            if self.data is not None and cr1 & CR1_ACK and not cr1 & CR1_STOP:
                 self.shift = self.dev.read() if self.dev else 0xFF
             self._flags()
             return v
@@ -262,54 +272,53 @@ class I2c(Regs):
 
     def _fetch(self):
         self.data = self.dev.read() if self.dev else 0xFF
-        self.shift = self.dev.read() if self.dev and self.r.get(0x00, 0) & (1 << 10) else None
+        self.shift = self.dev.read() if self.dev and self.r.get(0x00, 0) & CR1_ACK else None
         self._flags()
 
     def _flags(self):
-        self.sr1 &= ~0x44
+        self.sr1 &= ~(SR1_RXNE | SR1_BTF)
         if self.data is not None:
-            self.sr1 |= 0x40                    # RXNE
+            self.sr1 |= SR1_RXNE
             if self.shift is not None:
-                self.sr1 |= 0x04                # BTF
+                self.sr1 |= SR1_BTF             # a second byte waits behind the one in DR
 
     def wr(self, a, v):
-        if a == 0x00:                           # CR1
-            if v & (1 << 15):                   # SWRST
+        if a == 0x00:                           # CR1: START and STOP clear themselves once done
+            if v & CR1_SWRST:
                 self.reset()
                 self.r[0x00] = v
                 return
-            if v & 1 and v & (1 << 8):          # START
-                self.sr1 = (self.sr1 & ~0x46) | 1
-                self.sr2 |= 3
+            if v & CR1_PE and v & CR1_START:
+                self.sr1 = (self.sr1 & ~(SR1_ADDR | SR1_BTF | SR1_RXNE)) | SR1_SB
+                self.sr2 |= SR2_MSL | SR2_BUSY
                 self.data = self.shift = None
-                v &= ~(1 << 8)
-            if v & 1 and v & (1 << 9):          # STOP
+                v &= ~CR1_START
+            if v & CR1_PE and v & CR1_STOP:
                 self.dev = None
                 self.mode = None
-                self.sr2 &= ~7
-                self.sr1 &= ~0x84
-                v &= ~(1 << 9)
-            if not v & 1:
-                self.sr2 &= ~7
+                self.sr2 &= ~(SR2_MSL | SR2_BUSY | SR2_TRA)
+                self.sr1 &= ~(SR1_TXE | SR1_BTF)
+                v &= ~CR1_STOP
+            if not v & CR1_PE:
+                self.sr2 &= ~(SR2_MSL | SR2_BUSY | SR2_TRA)
             self.r[0x00] = v
         elif a == 0x10:                         # DR
-            if self.sr1 & 1:                    # address phase
-                self.sr1 &= ~1
-                dev = self.devices.get(v >> 1)
-                if dev:
-                    dev.start(bool(v & 1))
-                    self.dev = dev
-                    self.mode = 'rx' if v & 1 else 'tx'
-                    self.sr1 |= 2               # ADDR
-                    self.sr2 = (self.sr2 & ~4) | (0 if v & 1 else 4)
+            if self.sr1 & SR1_SB:               # the address byte after START
+                self.sr1 &= ~SR1_SB
+                read = bool(v & 1)
+                self.dev = self.devices.get(v >> 1)
+                if self.dev:
+                    self.dev.start(read)
+                    self.mode = 'rx' if read else 'tx'
+                    self.sr1 |= SR1_ADDR
+                    self.sr2 = (self.sr2 & ~SR2_TRA) | (0 if read else SR2_TRA)
                 else:
-                    self.dev = None
-                    self.sr1 |= 0x400           # AF: no device answers
+                    self.sr1 |= SR1_AF          # no device answers
             elif self.mode == 'tx' and self.dev:
                 self.dev.write(v & 0xFF)
-                self.sr1 |= 0x84                # TXE, BTF
+                self.sr1 |= SR1_TXE | SR1_BTF
         elif a == 0x14:
-            self.sr1 &= v | ~0xDF00             # rc_w0 error flags
+            self.sr1 &= v | ~0xDF00             # the error flags clear when written 0
         else:
             self.r[a] = v
 
@@ -374,6 +383,9 @@ class Backup:
                 'saved_at': int(time.time())}
 
 
+CRL_SECF, CRL_RSF, CRL_CNF, CRL_RTOFF = 1, 1 << 3, 1 << 4, 1 << 5
+
+
 class RtcF1(Regs):
     """The STM32F1 RTC: a 32-bit seconds counter with the second interrupt."""
 
@@ -395,18 +407,18 @@ class RtcF1(Regs):
     def advance(self, now):
         c = int(self.m.backup.seconds())
         if self.last is not None and c != self.last:
-            self.crl |= 1                       # SECF
+            self.crl |= CRL_SECF
         self.last = c
         self._irq()
 
     def _irq(self):
-        self.m.scs.set_irq(self.irq, bool(self.crh & self.crl & 1))
+        self.m.scs.set_irq(self.irq, bool(self.crh & self.crl & CRL_SECF))
 
     def rd(self, a):
         if a == 0x00:                           # CRH
             return self.crh
-        if a == 0x04:                           # CRL: always synchronized (RSF), last write done (RTOFF)
-            return self.crl | 0x28
+        if a == 0x04:                           # CRL: always synchronized, the last write always done
+            return self.crl | CRL_RSF | CRL_RTOFF
         if a in (0x18, 0x1C):                   # CNTH, CNTL
             c = int(self.m.backup.seconds())
             return (c >> 16) & 0xFFFF if a == 0x18 else c & 0xFFFF
@@ -417,15 +429,15 @@ class RtcF1(Regs):
             self.crh = v & 7
             self._irq()
         elif a == 0x04:
-            if self.crl & 0x10 and not v & 0x10 and self.cnf:  # leaving configuration mode sets the counter
+            if self.crl & CRL_CNF and not v & CRL_CNF and self.cnf:     # leaving configuration mode sets the counter
                 c = int(self.m.backup.seconds())
                 c = (self.cnf.get(0x18, c >> 16) << 16) | self.cnf.get(0x1C, c & 0xFFFF)
                 self.m.backup.set_seconds(c)
                 self.last = c
-            self.cnf = (self.cnf or {}) if v & 0x10 else None
-            self.crl = (self.crl & v & 1) | (v & 0x10)    # SECF: write 0 to clear; CNF
+            self.cnf = (self.cnf or {}) if v & CRL_CNF else None
+            self.crl = (self.crl & v & CRL_SECF) | (v & CRL_CNF)       # SECF clears when written 0
             self._irq()
-        elif a in (0x18, 0x1C) and self.crl & 0x10:
+        elif a in (0x18, 0x1C) and self.crl & CRL_CNF:
             self.cnf[a] = v & 0xFFFF
         else:
             self.r[a] = v

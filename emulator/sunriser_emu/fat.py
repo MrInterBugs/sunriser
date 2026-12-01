@@ -12,6 +12,10 @@ PART_START = 8192           # 4 MiB, where SD card formatters put the first part
 CLUSTER_SECTORS = 8         # 4 KiB clusters
 
 
+class MtoolsError(Exception):
+    pass
+
+
 def _mtools(command, *args, data=None):
     exe = shutil.which(command)
     if not exe:
@@ -19,7 +23,7 @@ def _mtools(command, *args, data=None):
     env = dict(os.environ, MTOOLS_SKIP_CHECK='1')
     r = subprocess.run([exe, *args], input=data, capture_output=True, env=env)
     if r.returncode:
-        raise FileNotFoundError(f'{command}: {r.stderr.decode(errors="replace").strip()}')
+        raise MtoolsError(f'{command}: {r.stderr.decode(errors="replace").strip()}')
     return r.stdout
 
 
@@ -33,19 +37,20 @@ def _drive(path):
     return f'{path}@@{start * SECTOR}'
 
 
-def make_card(path, size_mib, files, label='SUNRISER'):
+def make_card(path, size_mib, files):
     """Write a card image of size_mib MiB with files ({8.3 name: bytes}) in the root directory."""
     total = size_mib * 1024 * 1024 // SECTOR
     part = total - PART_START
+    # the MBR's first partition entry: not bootable, no CHS addresses, type 0x0C (FAT32 with LBA), start, length
     chs = bytes([0xFE, 0xFF, 0xFF])
-    mbr = (bytes(446) + bytes([0x00]) + chs + bytes([0x0C]) + chs + struct.pack('<II', PART_START, part)
-           + bytes(48) + b'\x55\xaa')
+    entry = bytes([0x00]) + chs + bytes([0x0C]) + chs + struct.pack('<II', PART_START, part)
+    mbr = bytes(446) + entry + bytes(48) + b'\x55\xaa'
     with open(path, 'wb') as f:
         f.truncate(total * SECTOR)
         f.write(mbr)
     drive = _drive(path)
     _mtools('mformat', '-i', drive, '-F', '-c', str(CLUSTER_SECTORS), '-T', str(part), '-h', '255', '-s', '63',
-            '-H', str(PART_START), '-v', label, '::')
+            '-H', str(PART_START), '-v', 'SUNRISER', '::')
     for name, data in files.items():
         put_file(path, name, data)
 
@@ -59,7 +64,7 @@ def get_file(path, name):
     """A file's content, or None if the card has no such file."""
     try:
         return _mtools('mcopy', '-n', '-i', _drive(path), '::/' + name, '-')
-    except FileNotFoundError:
+    except MtoolsError:
         return None
 
 
@@ -83,12 +88,12 @@ def sizes(path, directory):
 class LogFollower:
     """Prints the lines the firmware appends to its newest day log files (v1.007: LOGS/YYYY/MM/DD.LOG and .ERR),
     from a thread of its own (mtools reads the card next to the running device)."""
+    INTERVAL = 0.5              # seconds between polls
     RESCAN = 10                 # polls between looks for a newer day directory
 
-    def __init__(self, card, out, interval=0.5):
+    def __init__(self, card, out):
         self.card = card
         self.out = out
-        self.interval = interval
         self.day = None         # LOGS/YYYY/MM
         self.pos = {}
         self.partial = {}
@@ -107,14 +112,14 @@ class LogFollower:
                 self.day = self._newest_day()
                 if self.day:
                     self.pos = {self.day + '/' + n: size for n, size in sizes(self.card, self.day).items()}
-            except (FileNotFoundError, OSError, ValueError, struct.error):
+            except (MtoolsError, OSError):
                 pass
 
     def stop(self):
         self.stopping.set()
 
     def _run(self):
-        while not self.stopping.wait(self.interval):
+        while not self.stopping.wait(self.INTERVAL):
             self.poll()
 
     def _newest_day(self):
@@ -130,7 +135,7 @@ class LogFollower:
         with self.lock:
             try:
                 self._poll()
-            except (FileNotFoundError, OSError, ValueError, struct.error):
+            except (MtoolsError, OSError):
                 pass    # no logs yet, or the card changes under us: try again next time
 
     def _poll(self):

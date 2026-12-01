@@ -3,14 +3,19 @@ port to its web server. Offline (the default) nothing the device sends leaves 10
 has no uplink: it gets a gateway and a DNS server, but its DNS queries and connections of its own go nowhere."""
 import ctypes
 import ctypes.util
+import itertools
 import os
 import select
 import socket
 import threading
 import time
+import types
 
-GUEST = '10.0.2.15'
-POLL_IN, POLL_OUT, POLL_PRI, POLL_ERR, POLL_HUP = 1, 2, 4, 8, 16
+GUEST = '10.0.2.15'                     # the address libslirp's DHCP server gives the device
+# libslirp's SLIRP_POLL_* flags and the poll() flags they stand for
+SLIRP_POLL = {1: select.POLLIN, 2: select.POLLOUT, 4: select.POLLPRI, 8: select.POLLERR, 16: select.POLLHUP}
+ARP, IPV4 = b'\x08\x06', b'\x08\x00'      # ethertypes
+ICMP, TCP, UDP = 1, 6, 17
 
 
 class InAddr(ctypes.Structure):
@@ -81,25 +86,28 @@ def _addr(s):
 def offline_pass(f):
     """What the device may send offline: ARP, DHCP, ICMP and the segments of connections that came in through the
     forwarded port, all within 10.0.2.0/24."""
-    if len(f) < 34:
-        return len(f) >= 14 and f[12:14] == b'\x08\x06'
-    if f[12:14] == b'\x08\x06':
+    ethertype = f[12:14]
+    if ethertype == ARP:
         return True
-    if f[12:14] != b'\x08\x00' or f[14] >> 4 != 4:
+    if ethertype != IPV4 or len(f) < 34 or f[14] >> 4 != 4:
         return False
-    ihl = (f[14] & 15) * 4
+    ihl = (f[14] & 15) * 4                  # IPv4 header length
     dst = f[30:34]
-    if ihl < 20 or not (dst == b'\xff\xff\xff\xff' or dst[:3] == b'\x0a\x00\x02'):
+    if ihl < 20 or not (dst == b'\xff' * 4 or dst[:3] == bytes([10, 0, 2])):
         return False
-    l4 = f[14 + ihl:]
-    proto = f[23]
-    if proto == 1:
+    proto, payload = f[23], f[14 + ihl:]
+    if proto == ICMP:
         return True
-    if proto == 6:
-        return len(l4) >= 20 and (l4[13] & 0x12) != 0x02
-    if proto == 17:
-        return len(l4) >= 8 and int.from_bytes(l4[2:4], 'big') == 67
+    if proto == TCP:                        # anything but a SYN: no connections of its own
+        return len(payload) >= 20 and (payload[13] & 0x12) != 0x02
+    if proto == UDP:                        # to port 67: DHCP
+        return len(payload) >= 8 and int.from_bytes(payload[2:4], 'big') == 67
     return False
+
+
+def _flags(events, mapping):
+    """Translate poll event flags through {from: to}."""
+    return sum(to for flag, to in mapping.items() if events & flag)
 
 
 class Network:
@@ -109,16 +117,18 @@ class Network:
         self.online = online
         self.deliver = None                     # set by the machine: frame -> device
         self.timers = {}
-        self.pollfds = []
+        self.timer_keys = itertools.count(1)
+        self.pollfds = []                       # [fd, SLIRP_POLL events wanted, events ready]
         cfg = SlirpConfig(version=1, in_enabled=True, vnetwork=_addr('10.0.2.0'), vnetmask=_addr('255.255.255.0'),
                           vhost=_addr('10.0.2.2'), vdhcp_start=_addr(GUEST), vnameserver=_addr('10.0.2.3'),
                           vhostname=b'sunriser-emulator', disable_host_loopback=not online)
+        # (the sockets need no registering: poll() asks libslirp for them each time)
         self._cb = SlirpCb(send_packet=SEND(self._send_packet), guest_error=ERROR(self._guest_error),
                            clock_get_ns=CLOCK(lambda _: time.monotonic_ns()), timer_new=TIMER_NEW(self._timer_new),
                            timer_free=TIMER_FREE(self._timer_free), timer_mod=TIMER_MOD(self._timer_mod),
                            register_poll_fd=FD(lambda fd, _: None), unregister_poll_fd=FD(lambda fd, _: None),
                            notify=NOTIFY(lambda _: None))
-        self._cfg = cfg
+        self._cfg = cfg                         # the ctypes objects handed to libslirp must outlive it
         self._add_poll = ADD_POLL(self._add_poll_cb)
         self._get_revents = GET_REVENTS(self._get_revents_cb)
         self.slirp = self.lib.slirp_new(ctypes.byref(cfg), ctypes.byref(self._cb), None)
@@ -140,10 +150,8 @@ class Network:
         self.log(f'network: {msg.decode(errors="replace")}')
 
     def _timer_new(self, cb, opaque, _):
-        key = len(self.timers) + 1
-        while key in self.timers:
-            key += 1
-        self.timers[key] = [cb, opaque, None]
+        key = next(self.timer_keys)
+        self.timers[key] = types.SimpleNamespace(cb=cb, opaque=opaque, expire_ms=None)
         return key
 
     def _timer_free(self, key, _):
@@ -151,7 +159,7 @@ class Network:
 
     def _timer_mod(self, key, expire_ms, _):
         if key in self.timers:
-            self.timers[key][2] = expire_ms
+            self.timers[key].expire_ms = expire_ms
 
     def _add_poll_cb(self, fd, events, _):
         self.pollfds.append([fd, events, 0])
@@ -171,22 +179,18 @@ class Network:
         self.pollfds = []
         self.lib.slirp_pollfds_fill(self.slirp, ctypes.byref(timeout), self._add_poll, None)
         p = select.poll()
-        for fd, ev, _ in self.pollfds:
-            mask = ((select.POLLIN if ev & POLL_IN else 0) | (select.POLLOUT if ev & POLL_OUT else 0)
-                    | (select.POLLPRI if ev & POLL_PRI else 0))
-            p.register(fd, mask)
+        for fd, events, _ in self.pollfds:
+            p.register(fd, _flags(events, SLIRP_POLL))
         ready = dict(p.poll(0))
+        to_slirp = {to: flag for flag, to in SLIRP_POLL.items()}
         for item in self.pollfds:
-            r = ready.get(item[0], 0)
-            item[2] = ((POLL_IN if r & select.POLLIN else 0) | (POLL_OUT if r & select.POLLOUT else 0)
-                       | (POLL_PRI if r & select.POLLPRI else 0) | (POLL_ERR if r & select.POLLERR else 0)
-                       | (POLL_HUP if r & select.POLLHUP else 0))
+            item[2] = _flags(ready.get(item[0], 0), to_slirp)
         self.lib.slirp_pollfds_poll(self.slirp, 0, self._get_revents, None)
         now = time.monotonic_ns() // 1_000_000
-        for key, (cb, opaque, expire) in list(self.timers.items()):
-            if expire is not None and expire <= now and key in self.timers:
-                self.timers[key][2] = None
-                cb(opaque)
+        for key, timer in list(self.timers.items()):
+            if timer.expire_ms is not None and timer.expire_ms <= now and key in self.timers:
+                timer.expire_ms = None
+                timer.cb(timer.opaque)
 
     def _relay(self, listen, port):
         """Connections on a non-loopback address are relayed through a loopback forward: libslirp shows the device
@@ -203,36 +207,33 @@ class Network:
         target = probe.getsockname()[1]
         probe.close()
 
-        def pump(a, b):
+        def pump(src, dst):
             try:
-                while True:
-                    data = a.recv(16384)
-                    if not data:
-                        break
-                    b.sendall(data)
+                while data := src.recv(16384):
+                    dst.sendall(data)
             except OSError:
                 pass
-            for s in (a, b):
+            for s in (src, dst):
                 try:
                     s.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
 
-        def conn(c):
+        def relay(client):
             try:
-                b = socket.create_connection(('127.0.0.1', target))
+                forward = socket.create_connection(('127.0.0.1', target))
             except OSError:
-                c.close()
+                client.close()
                 return
-            threading.Thread(target=pump, args=(b, c), daemon=True).start()
-            pump(c, b)
-            c.close()
-            b.close()
+            threading.Thread(target=pump, args=(forward, client), daemon=True).start()
+            pump(client, forward)
+            client.close()
+            forward.close()
 
         def accept():
             while True:
-                c, _ = ls.accept()
-                threading.Thread(target=conn, args=(c,), daemon=True).start()
+                client, _ = ls.accept()
+                threading.Thread(target=relay, args=(client,), daemon=True).start()
 
         threading.Thread(target=accept, daemon=True).start()
         return target

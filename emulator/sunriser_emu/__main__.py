@@ -8,6 +8,7 @@ import sys
 from . import fat
 from .bee import Bee
 from .machine import BOARDS, Machine, create_state
+from .net import Network
 
 
 def parse_mac(s):
@@ -30,7 +31,7 @@ def main(argv=None):
     ap.add_argument('--card-size', type=int, default=512, metavar='MIB', help='size of a new card image (512)')
     ap.add_argument('--mac', type=parse_mac, help='MAC address of a new device (default: random, locally administered)')
     ap.add_argument('--speed', type=float, default=1.0, help='run the device\'s time n times faster (if the host can)')
-    ap.add_argument('-q', '--quiet', action='store_true', help='do not print the firmware\'s debug output')
+    ap.add_argument('-q', '--quiet', action='store_true', help='do not print the firmware\'s log')
     args = ap.parse_args(argv)
 
     board = args.board
@@ -53,7 +54,7 @@ def main(argv=None):
             ap.error(f'no device in {state} yet: give the update file to start from with --bee')
         meta = create_state(state, board, bee, args.card_size, args.mac)
         print(f'new SunRiser {board} in {state}: {bee.description} (sha256 {bee.sha256[:16]}...), '
-              f'MAC {":".join(meta["mac"][i:i + 2] for i in range(0, 12, 2))}', file=sys.stderr)
+              f'MAC {bytes.fromhex(meta["mac"]).hex(":")}', file=sys.stderr)
     else:
         with open(meta_path) as f:
             meta = json.load(f)
@@ -68,7 +69,6 @@ def main(argv=None):
                 print(f'{bee.description} copied onto the card as NEW.BEE: the device installs it now',
                       file=sys.stderr)
 
-    from .net import Network
     network = Network(args.port, args.listen, args.online, lambda msg: print(f'* {msg}', file=sys.stderr))
     m = Machine(board, state, network, quiet=args.quiet, speed=args.speed)
     print(f'SunRiser {board} ({m.board.mcu}) on http://{args.listen}:{args.port}/ '

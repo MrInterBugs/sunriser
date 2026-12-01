@@ -167,8 +167,8 @@ class Machine:
 
     # -- flash programming --
     def _flash_store(self, uc, access, addr, size, value, _):
-        """A store into flash (mapped read-only, so that a store comes here): the firmware's programming. The store
-        then takes place."""
+        """Flash is mapped read-only so that stores come here: they are the firmware programming it. Noted, they go
+        ahead."""
         off = addr - (self.board.flash_base if addr >= self.board.flash_base else 0)
         if not 0 <= off < self.board.flash_size:
             return False

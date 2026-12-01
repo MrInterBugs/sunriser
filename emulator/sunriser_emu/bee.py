@@ -7,7 +7,8 @@ IMAGES = {8: ('bootloader', 'firmware'), 10: ('bootloader10', 'firmware10')}
 
 
 def records(data):
-    """(key, value) of every record, in file order."""
+    """(key, value) of every record, in file order. The records follow CDB's table of 256 (position, length) pairs;
+    the hash tables they point to come after the records."""
     end = min(struct.unpack_from('<I', data, i * 8)[0] for i in range(256))
     off = 0x800
     while off < end:
@@ -26,13 +27,10 @@ class Bee:
         self.sha256 = hashlib.sha256(self.data).hexdigest()
         self.raw = {k[3:].decode(): v for k, v in records(self.data) if k.startswith(b'___')}
 
-    def text(self, name):
-        v = self.raw.get(name)
-        return v.decode('utf-8', 'replace') if v is not None else None
-
     @property
     def description(self):
-        return self.text('firmware_description') or '(no firmware description)'
+        v = self.raw.get('firmware_description')
+        return v.decode('utf-8', 'replace') if v else '(no firmware description)'
 
     def images(self, board):
         """(bootloader, application) images for a board."""
